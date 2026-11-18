@@ -16,7 +16,8 @@ export type SignalMessageInput = {
 export type ExtractLogEvent = {
   time: string;
   level: "info" | "warn" | "error";
-  event: "signal_extract_retry" | "signal_extract_success" | "signal_extract_failed";
+  event: "signal_extract_started" | "signal_extract_retry" | "signal_extract_success" | "signal_extract_failed";
+  source?: "rules" | "llm";
   messageId: string;
   attempt?: number;
   attempts?: number;
@@ -117,6 +118,7 @@ export async function extractMessageSignalWithAttempts(options: ExtractMessageSi
       time: new Date().toISOString(),
       level: "info",
       event: "signal_extract_success",
+      source: "rules",
       messageId: options.message.messageId,
       attempt: 1,
       attempts: 1,
@@ -134,6 +136,10 @@ export async function extractMessageSignalWithAttempts(options: ExtractMessageSi
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      options.logger?.({
+        time: new Date().toISOString(), level: "info", event: "signal_extract_started", source: "llm",
+        messageId: options.message.messageId, attempt, maxAttempts, provider: options.provider, model: options.model
+      });
       const response = await options.client.chat.completions.create({
         model: options.model,
         messages: buildMessages(options.message),
@@ -147,6 +153,7 @@ export async function extractMessageSignalWithAttempts(options: ExtractMessageSi
         time: new Date().toISOString(),
         level: "info",
         event: "signal_extract_success",
+        source: "llm",
         messageId: options.message.messageId,
         attempt,
         attempts: attempt,

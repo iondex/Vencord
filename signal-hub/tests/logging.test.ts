@@ -77,6 +77,37 @@ test("debug output is opt-in and color does not alter raw JSONL or allow termina
     assert.equal(records(directory)[1].routeName, "route\n\x1b[31m");
 });
 
+test("transient output verification remains in JSONL without warning on the console", async context => {
+    const { directory, logger } = fixture(context);
+    const output: string[] = [];
+    const log = logger({ output: line => output.push(line), color: false });
+    log("message_planned", { messageKey: "discord:2:5:200", state: "safety_pending" });
+    log("message_planned", { messageKey: "discord:2:3:100", state: "waiting_config" });
+    await log.close();
+    assert.equal(output.length, 1);
+    assert.match(output[0], /WARN.*waiting for configuration/);
+    assert.deepEqual(records(directory).map(entry => entry.level), ["debug", "warn"]);
+});
+
+test("signal results and safe delivery diagnostics are concise while detailed lifecycle events remain in JSONL", async context => {
+    const { directory, logger } = fixture(context);
+    const output: string[] = [];
+    const log = logger({ output: line => output.push(line), color: false });
+    log("signal_extraction_started", { model: "deepseek-flash", source: "llm", inputChars: 100 });
+    log("signal_extraction_skipped", { state: "review", reason: "stale_signal" });
+    log("signal_extraction_finished", { routeName: "Test", model: "deepseek-flash", source: "llm", result: "signal", signalCount: 2, acceptedSignals: 1, deliveryJobs: 1, durationMs: 1000 });
+    log("signal_extraction_failed", { model: "deepseek-flash", source: "llm", state: "pending", code: "model_http_429", status: 429, retryAt: Date.now() + 1000 });
+    log("delivery_finished", { routeName: "Test", state: "uncertain", code: "send_outcome_unknown", reason: "discord_connection_failed" });
+    await log.close();
+    assert.equal(output.length, 3);
+    assert.match(output[0], /INFO Signal extraction completed.*deepseek-flash \(llm\).*1\/2 signals accepted.*1 deliveries queued.*1000ms/);
+    assert.match(output[1], /ERROR Signal extraction failed.*model_http_429/);
+    assert.match(output[2], /ERROR Delivery pending.*route Test.*send_outcome_unknown.*discord_connection_failed/);
+    assert.equal(records(directory).length, 5);
+    assert.equal(records(directory)[3].status, 429);
+    assert.doesNotMatch(output.join(""), /inputChars|retryAt|stale_signal/);
+});
+
 test("file open errors do not crash logging, block shutdown or flood the console", async context => {
     const { directory, logger } = fixture(context);
     const path = join(directory, "logs");

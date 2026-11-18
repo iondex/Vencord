@@ -32,7 +32,7 @@ export function recoverLogger(store: Store, path: string, accountId: string, exc
     } finally { logger.close(); }
 }
 
-function snowflakeBefore(time: number) { return ((BigInt(Math.max(0, Math.trunc(time) - 1420070400000))) << 22n).toString(); }
+export function snowflakeBefore(time: number) { return ((BigInt(Math.max(0, Math.trunc(time) - 1420070400000))) << 22n).toString(); }
 
 export async function recoverBotHistory(store: Store, botToken: string, accountId: string, excludedServerIds: string[], fetcher: typeof fetch = fetch) {
     const config = store.config();

@@ -1,6 +1,16 @@
 import { Store } from "./storage.js";
 
+export function refreshRecoveryCoverage(store: Store, settings: { recoveryAccountId: string; loggerDatabase: string; botHistoryEnabled: boolean; }, botTokenPresent = false) {
+    const requested = Boolean(settings.loggerDatabase || settings.botHistoryEnabled);
+    const complete = settings.recoveryAccountId && (!settings.botHistoryEnabled || botTokenPresent);
+    const status = !requested ? "not_configured" : complete ? "configured" : "misconfigured";
+    store.setMetadata("history_recovery_status", status);
+    if (status === "misconfigured") store.alert("history_coverage_degraded", "Enabled history recovery requires recoveryAccountId, and Bot history requires a Bot token");
+    else store.resolveAlert("history_coverage_degraded");
+}
+
 export function refreshHealthAlerts(store: Store, now = Date.now()) {
+    const expired = store.expireSignals(now);
     const syncedAt = Number(store.metadata("config_synced_at") ?? 0);
     if (!store.metadata("config_hash")) store.alert("config_missing", "No valid configuration is available; incoming messages are archived and waiting", "critical");
     else store.resolveAlert("config_missing");
@@ -19,7 +29,7 @@ export function refreshHealthAlerts(store: Store, now = Date.now()) {
             SELECT 1 FROM delivery_attempts WHERE job_id=jobs.id AND outcome='preflight_failed' AND error=jobs.error
         )) AS safety,
         max(error GLOB 'discord_http_*' AND error!='discord_http_429') AS rejected,
-        max(error='signal_extraction_failed') AS extraction FROM jobs
+        max(kind='extract' AND (error IN ('signal_extraction_failed','missing_model_key') OR error GLOB 'model_*')) AS extraction FROM jobs
         WHERE state IN ('pending','leased','sending','retry_wait','uncertain','held','dead','review')`).get() as any;
     if (outstanding.uncertain) store.alert("delivery_uncertain", "A Discord send has an uncertain outcome; reconciliation is required before retry", "critical");
     else store.resolveAlert("delivery_uncertain");
@@ -30,6 +40,7 @@ export function refreshHealthAlerts(store: Store, now = Date.now()) {
     if (!store.db.prepare("SELECT 1 FROM messages WHERE state='route_conflict' LIMIT 1").get()) store.resolveAlert("route_conflict");
     if (store.db.prepare("SELECT 1 FROM quarantine LIMIT 1").get()) store.alert("capture_quarantine", "Rejected captures are retained in quarantine; inspect /api/status and the local sender queue");
     else store.resolveAlert("capture_quarantine");
+    return expired;
 }
 
 export async function flushAlerts(store: Store, webhook: string | undefined, fetcher: typeof fetch = fetch, now = Date.now()) {

@@ -15,7 +15,7 @@ function safeUrl(value: unknown) {
     try { const url = new URL(value); return ["https:", "http:"].includes(url.protocol) ? url.toString() : ""; } catch { return ""; }
 }
 
-function clip(value: string, limit: number) {
+export function clip(value: string, limit: number) {
     let boundary = Math.max(0, limit);
     if (/[\uD800-\uDBFF]/.test(value[boundary - 1] ?? "")) boundary--;
     return value.slice(0, boundary);

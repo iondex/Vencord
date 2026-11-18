@@ -9,9 +9,11 @@ type LogFields = Record<string, string | number | boolean | null>;
 
 function levelFor(event: string, fields: LogFields) {
     if (event === "capture_committed") return "debug";
+    if (["signal_extraction_started", "signal_extraction_skipped"].includes(event)) return "debug";
+    if (event === "delivery_reconciliation_deferred") return "warn";
     if (event === "message_planned") {
         if (fields.state === "route_conflict") return "error";
-        return ["waiting_config", "safety_pending"].includes(String(fields.state)) ? "warn" : "debug";
+        return fields.state === "waiting_config" ? "warn" : "debug";
     }
     if (event === "delivery_finished") return ["uncertain", "dead"].includes(String(fields.state)) ? "error" : "warn";
     if (/failed|unavailable/.test(event)) return "error";
@@ -27,10 +29,14 @@ function consoleMessage(event: string, fields: Record<string, unknown>) {
         delivery_finished: "Delivery pending", delivery_repair_scheduled: "Delivery repair scheduled", route_test_queued: "Route test queued",
         test_mode_changed: "Test mode changed",
         dashboard_started: "Status dashboard started", dashboard_listen_failed: "Status dashboard unavailable",
+        signal_extraction_started: "Signal extraction started", signal_extraction_finished: "Signal extraction completed",
+        signal_extraction_skipped: "Signal extraction skipped", signal_extraction_failed: "Signal extraction failed",
+        signal_jobs_expired: "Expired signal jobs archived",
+        delivery_reconciliation_deferred: "Delivery reconciliation deferred",
     };
     const states: Record<string, string> = {
         pending: "queued", leased: "preparing", sending: "sending", sent: "sent", retry_wait: "awaiting repair",
-        uncertain: "awaiting reconciliation", held: "held for safety", dead: "failed", review: "needs review", routed: "queued",
+        uncertain: "awaiting reconciliation", held: "held for safety", dead: "failed", review: "needs review", expired: "expired", routed: "queued",
         no_matching_route: "no matching route", waiting_config: "waiting for configuration", route_conflict: "route conflict", safety_pending: "waiting for safety verification",
     };
     const details: string[] = [];
@@ -41,7 +47,11 @@ function consoleMessage(event: string, fields: Record<string, unknown>) {
     if (fields.routeName || fields.routeId) details.push(`route ${fields.routeName || fields.routeId}`);
     if (fields.target) details.push(`→ ${fields.target}`);
     if (fields.state && event !== "delivery_sent") details.push(states[String(fields.state)] ?? String(fields.state));
-    if (fields.code || fields.reason) details.push(String(fields.code || fields.reason));
+    if (fields.code) details.push(String(fields.code));
+    if (fields.reason && fields.reason !== fields.code) details.push(String(fields.reason));
+    if (fields.model) details.push(`${fields.model} (${fields.source})`);
+    if (fields.result) details.push(fields.result === "irrelevant" ? "no entry signal" : `${fields.acceptedSignals}/${fields.signalCount} signals accepted · ${fields.deliveryJobs} deliveries queued`);
+    if (fields.failed) details.push(`${fields.failed} checks failed`);
     if (fields.attempts) details.push(`attempt ${fields.attempts}`);
     if (fields.jobs !== undefined) details.push(`${fields.jobs} jobs`);
     if (fields.durationMs !== undefined) details.push(`${fields.durationMs}ms`);

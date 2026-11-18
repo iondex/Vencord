@@ -78,6 +78,19 @@ test("empty exclusions are valid; cycles including Signal and cross-server route
     assert.throws(() => validateSnapshot({ ...config, signal: { ...config.signal, enabled: true, routeIds: ["route"], targetChannelId: "3" } }), /unsafe_route_cycle/);
 });
 
+test("configuration updates leave archived messages without a matching route untouched", context => {
+    const store = fixture(context);
+    const config = configuration();
+    store.installConfig({ ...config, routes: [] });
+    ingest(store, capture());
+    planMessages(store, []);
+    assert.equal(rows(store, "messages")[0].state, "no_matching_route");
+    store.installConfig(config);
+    planMessages(store, []);
+    assert.equal(rows(store, "messages")[0].state, "no_matching_route");
+    assert.equal(rows(store, "jobs").length, 0);
+});
+
 test("X links require a matching source route and keep text or embed-only URLs through delivery", async context => {
     const store = fixture(context);
     const config = configuration();
@@ -202,6 +215,28 @@ test("own outputs cannot generate jobs before ACK, after ACK, after restart or d
     assert.equal(store.ownOutput(capture("203", { channelId: "5", message: { id: "203", author: { id: "9" }, webhook_id: "10" } })), undefined);
 });
 
+test("output verification waits between checks, resolves after ACK and never blocks source delivery", context => {
+    const store = fixture(context);
+    store.installConfig(configuration());
+    store.db.prepare("INSERT INTO sender_history VALUES('webhook:10','5','','2',?)").run(Date.now());
+    store.db.prepare("INSERT INTO sink_deliveries VALUES('echo','echo','webhook:10','5','','intent','',?,?)").run(Date.now(), Date.now());
+    ingest(store, capture("200", { channelId: "5", message: { id: "200", author: { id: "10" }, webhook_id: "10" } }));
+    planMessages(store, []);
+    const echoState = () => (store.db.prepare("SELECT state FROM messages WHERE message_key='discord:2:5:200'").get() as any).state;
+    assert.equal(echoState(), "safety_pending");
+    store.db.prepare("UPDATE sink_deliveries SET state='sent',message_id='200'").run();
+    store.db.prepare("UPDATE messages SET checked_at=? WHERE message_key='discord:2:5:200'").run(Date.now() + 1000);
+    ingest(store, capture("201"));
+    planMessages(store, []);
+    assert.equal(echoState(), "safety_pending");
+    assert.equal(rows(store, "jobs").length, 1);
+    assert.equal(rows(store, "jobs")[0].message_key, "discord:2:3:201");
+    store.db.prepare("UPDATE messages SET checked_at=0 WHERE message_key='discord:2:5:200'").run();
+    planMessages(store, []);
+    assert.equal(echoState(), "self_generated");
+    assert.equal(rows(store, "jobs").length, 1);
+});
+
 test("lost response is uncertain and never blindly resent; durable intent still guards loops", async context => {
     const store = fixture(context);
     store.installConfig(configuration()); ingest(store, capture()); planMessages(store, []);
@@ -253,7 +288,7 @@ test("retrying a rejected webhook through a Bot updates intent identity and rema
     await botSender.reconcile();
     assert.equal(rows(store, "jobs")[0].state, "sent");
     assert.equal(rows(store, "sink_deliveries")[0].message_id, "200");
-    assert.deepEqual(events, [{ event: "delivery_sent", jobId: rows(store, "jobs")[0].id, target: "5", messageId: "200", reconciled: true }]);
+    assert.deepEqual(events, [{ event: "delivery_sent", jobId: rows(store, "jobs")[0].id, target: "5", messageId: "200", reconciled: true, routeId: "route", routeName: "Test" }]);
 });
 
 test("ready retries and periodic repairs run before subsequently admitted fresh work", context => {
@@ -385,6 +420,33 @@ test("successful extraction is reused without a key when generating durable deli
     await runExtraction(store, job, undefined, []);
     assert.equal(rows(store, "jobs").find(row => row.kind === "extract").state, "done");
     assert.equal(rows(store, "jobs").filter(row => row.kind === "signal").length, 1);
+});
+
+test("Signal alerts restore the original sender and render entry details without source channels or model labels", async context => {
+    const store = fixture(context);
+    const config = configuration();
+    config.signal = { ...config.signal, enabled: true, routeIds: ["route"], targetChannelId: "6" };
+    store.installConfig(config);
+    ingest(store, capture("100", { message: {
+        id: "100", author: { id: "4", username: "trader", global_name: "Trader Display" },
+        content: "Bought AAPL @ 100 <@7> <#3> @everyone https://discord.com/channels/2/3/100",
+        referenced_message: { author: { username: "reply-author" }, content: "Old context only" },
+    } }));
+    planMessages(store, []);
+    const job = store.claim("extract");
+    store.db.prepare("INSERT INTO extractions VALUES(?,?,?,?)").run(job.message_key, "route", JSON.stringify({ kind: "signal", signals: [
+        { kind: "equity_entry", ticker: "AAPL", side: "long", entryPrice: 100, positionSize: "1/4 position", riskNotes: ["Stop below 95"] },
+    ] }), Date.now());
+    await runExtraction(store, job, undefined, []);
+    const body = JSON.parse(rows(store, "jobs").find(row => row.kind === "signal").body);
+    assert.match(body.content, /\*\*发送者: Trader Display\*\*/);
+    assert.match(body.content, /时间: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ET/);
+    assert.match(body.content, /AAPL LONG @ 100/);
+    assert.match(body.content, /仓位: 1\/4 position/);
+    assert.match(body.content, /风险: Stop below 95/);
+    assert.match(body.content, /> Bought AAPL @ 100/);
+    assert.doesNotMatch(body.content, /来源|reply-author|Old context only|\[MAIN\]|REPLY CONTEXT|<@|<#|@everyone|discord\.com\/channels/);
+    assert.deepEqual(body.allowed_mentions, { parse: [] });
 });
 
 test("route replacements and reply labels are shared by forwarding and bounded model input", () => {

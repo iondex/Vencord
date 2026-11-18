@@ -3,8 +3,8 @@ const number = value => new Intl.NumberFormat("zh-CN").format(value ?? 0);
 const time = value => value ? new Date(value).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "暂无";
 const duration = seconds => seconds < 60 ? `${Math.floor(seconds)} 秒` : seconds < 3600 ? `${Math.floor(seconds / 60)} 分钟` : `${(seconds / 3600).toFixed(1)} 小时`;
 const bytes = value => value >= 1048576 ? `${(value / 1048576).toFixed(1)} MB` : `${(value / 1024).toFixed(1)} KB`;
-const labels = { pending: "排队中", leased: "准备投递", sending: "发送中", sent: "已送达", retry_wait: "等待补发", uncertain: "待对账", held: "已暂缓", dead: "失败待修复", review: "需人工检查", waiting_config: "等待配置", safety_pending: "等待安全确认", routed: "已生成投递", no_matching_route: "无匹配路由", test_mode_filtered: "测试模式过滤", before_forward_cutoff: "早于时间边界", filtered_self: "本人消息", own_output: "本系统输出", self_generated: "防回流过滤", excluded_server: "排除服务器", archived_unsupported: "仅归档", keyword_blocked: "关键词过滤", chinese_blocked: "中文过滤" };
-const alertLabels = { history_coverage_degraded: "未配置独立历史补采", config_sync: "配置同步失败", config_stale: "配置缓存过旧", delivery_retries_exhausted: "投递重试耗尽", discord_safety: "目标身份或防回流检查待确认", discord_rejected: "Discord 拒绝投递", route_conflict: "来源匹配多条路由", scheduler_failed: "投递调度异常" };
+const labels = { pending: "排队中", leased: "准备投递", sending: "发送中", sent: "已送达", retry_wait: "等待补发", uncertain: "待对账", held: "已暂缓", dead: "失败待修复", review: "需人工检查", expired: "已过期归档", waiting_config: "等待配置", safety_pending: "等待安全确认", routed: "已生成投递", no_matching_route: "无匹配路由", test_mode_filtered: "测试模式过滤", before_forward_cutoff: "早于时间边界", filtered_self: "本人消息", own_output: "本系统输出", self_generated: "防回流过滤", excluded_server: "排除服务器", archived_unsupported: "仅归档", keyword_blocked: "关键词过滤", chinese_blocked: "中文过滤" };
+const alertLabels = { history_coverage_degraded: "独立补采配置不完整", config_sync: "配置同步失败", config_stale: "配置缓存过旧", delivery_uncertain: "投递结果不确定", delivery_attention: "投递需关注", delivery_retries_exhausted: "投递重试耗尽", discord_safety: "目标身份或防回流检查待确认", discord_rejected: "Discord 拒绝投递", route_conflict: "来源匹配多条路由", scheduler_failed: "投递调度异常" };
 let snapshot;
 let timer;
 let loading = false;
@@ -77,17 +77,27 @@ function render(data) {
     text("success", stats.successRate24h === null ? "暂无尝试" : `${(stats.successRate24h * 100).toFixed(1)}%`);
     text("failed", `24h 失败尝试 ${number(data.traffic.day.failedAttempts)} 次 · 近 1 分钟收 / 发 ${number(data.traffic.minute.captured)} / ${number(data.traffic.minute.delivered)}`);
     text("mode", data.testMode ? "测试模式" : "全路由模式");
-    facts("runtime", [["服务持续运行", duration(data.uptimeSeconds)], ["配置同步", data.config.syncedAt ? `${time(data.config.syncedAt)} · ${duration(data.config.ageSeconds)}前` : "暂无有效配置"], ["最后接收 / 送达", `${time(stats.lastCapturedAt)} / ${time(stats.lastDeliveredAt)}`], ["发送耗时 P95", data.deliveryDurationP95Ms === null ? "暂无成功样本" : `${number(data.deliveryDurationP95Ms)} ms · 最近 ${number(data.deliveryDurationSamples)} 次成功尝试`], ["数据库 / 进程内存", `${bytes(data.resources.databaseBytes)} / ${bytes(data.resources.rssBytes)}`], ["隔离记录 / 进程", `${number(data.quarantined)} 条 / PID ${data.resources.pid}`]]);
-    element("pipeline").replaceChildren(...["pending", "sending", "sent", "retry_wait", "uncertain", "held", "leased", "review", "dead"].map(state => {
+    facts("runtime", [["服务持续运行", duration(data.uptimeSeconds)], ["配置同步", data.config.syncedAt ? `${time(data.config.syncedAt)} · ${duration(data.config.ageSeconds)}前` : "暂无有效配置"], ["独立历史补采", { not_configured: "未启用 · 使用持久化采集队列", configured: "已配置 · 故障见告警", misconfigured: "配置不完整" }[data.recovery?.status] ?? "未启用"], ["最后接收 / 送达", `${time(stats.lastCapturedAt)} / ${time(stats.lastDeliveredAt)}`], ["发送耗时 P95", data.deliveryDurationP95Ms === null ? "暂无成功样本" : `${number(data.deliveryDurationP95Ms)} ms · 最近 ${number(data.deliveryDurationSamples)} 次成功尝试`], ["数据库 / 进程内存", `${bytes(data.resources.databaseBytes)} / ${bytes(data.resources.rssBytes)}`], ["隔离记录 / 进程", `${number(data.quarantined)} 条 / PID ${data.resources.pid}`]]);
+    element("pipeline").replaceChildren(...["pending", "sending", "sent", "retry_wait", "uncertain", "held", "leased", "review", "dead", "expired"].map(state => {
         const item = document.createElement("dl"); const title = document.createElement("dt"); const value = document.createElement("dd");
         title.textContent = labels[state]; value.textContent = number(data.jobStates.filter(row => row.kind !== "extract" && row.state === state).reduce((total, row) => total + row.total, 0)); item.append(title, value); return item;
     }));
-    const extract = data.jobStates.filter(row => row.kind === "extract" && row.state !== "sent").reduce((total, row) => total + row.total, 0);
-    text("archive-states", `解析任务未完成 ${number(extract)} · ${data.messageStates.map(row => `${labels[row.state] ?? row.state} ${number(row.total)}`).join(" · ") || "暂无归档"}`);
+    text("archive-states", `解析任务未完成 ${number(data.pendingExtractions)} · ${data.messageStates.map(row => `${labels[row.state] ?? row.state} ${number(row.total)}`).join(" · ") || "暂无归档"}`);
     text("route-count", `${data.config.enabledRoutes} / ${data.config.routes} 已启用`); renderRoutes(); chart(data.timeline);
-    text("alert-count", `${data.activeAlerts.length} 项`);
-    list("alerts", data.activeAlerts.map(alert => [alertLabels[alert.code] || alert.code, `${alert.code} · ${alert.severity === "critical" ? "严重" : "警告"} · ${time(alert.since)}${alert.lastNotifiedAt ? ` · 最近通知 ${time(alert.lastNotifiedAt)}` : " · 等待通知"}`]), "暂无活动告警");
-    list("failures", data.recentFailures.map(failure => [failure.code || failure.outcome, `${time(failure.time)} · ${data.routes.find(route => route.routeId === failure.routeId)?.name || failure.routeId} → ${failure.target}${failure.status ? ` · HTTP ${failure.status}` : ""}`]), "暂无失败尝试");
+    const notificationChannel = !data.notifications ? "通知状态未知" : !data.notifications.enabled ? "通知未启用"
+        : data.notifications.failures ? `通知通道重试中 · ${time(data.notifications.nextAttemptAt)}` : "通知已启用";
+    text("alert-count", `${data.activeAlerts.length} 项 · ${notificationChannel}`);
+    list("alerts", data.activeAlerts.map(alert => {
+        const notification = !data.notifications ? "通知状态未知" : !data.notifications.enabled ? "通知未启用"
+            : alert.notificationFailures ? `通知失败 · 最早重试 ${time(Math.max(alert.nextNotificationAt, data.notifications.nextAttemptAt))}`
+                : alert.lastNotifiedAt ? `最近通知 ${time(alert.lastNotifiedAt)}` : "等待发送";
+        return [alertLabels[alert.code] || alert.code, `${alert.code} · ${alert.severity === "critical" ? "严重" : "警告"} · ${time(alert.since)} · ${notification}`];
+    }), "暂无活动告警");
+    list("failures", data.recentFailures.map(failure => {
+        const current = failure.currentState === "uncertain" ? "待对账 · 暂不重发" : labels[failure.currentState] || "状态未知";
+        const retry = ["pending", "retry_wait"].includes(failure.currentState) ? ` · 下次尝试 ${time(failure.nextAttemptAt)}` : "";
+        return [`${failure.code || failure.outcome} · ${current}`, `${time(failure.time)} · ${data.routes.find(route => route.routeId === failure.routeId)?.name || failure.routeId} → ${failure.target}${failure.status ? ` · HTTP ${failure.status}` : ""} · 累计尝试 ${number(failure.totalAttempts)} 次 · 此后尝试 ${number(failure.subsequentAttempts)} 次${retry}`];
+    }), "暂无失败尝试");
 }
 async function refresh() {
     clearTimeout(timer);

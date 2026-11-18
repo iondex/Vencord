@@ -24,7 +24,7 @@ export function safetyState(store: Store, event: CaptureEnvelope, excludedServer
 
 export function planMessages(store: Store, excludedServerIds: string[], limit = 100, log?: HubLog) {
     const rows = store.db.prepare("SELECT * FROM messages WHERE state='pending' ORDER BY created_at LIMIT ?").all(limit) as any[];
-    const deferred = store.db.prepare("SELECT * FROM messages WHERE state='safety_pending' ORDER BY checked_at,created_at LIMIT ?").all(Math.max(1, Math.floor(limit / 5))) as any[];
+    const deferred = store.db.prepare("SELECT * FROM messages WHERE state='safety_pending' AND checked_at<=? ORDER BY checked_at,created_at LIMIT ?").all(Date.now() - 1000, Math.max(1, Math.floor(limit / 5))) as any[];
     rows.push(...deferred);
     const configurations = new Map<string, ReturnType<Store["config"]>>();
     for (const row of rows) {

@@ -1,13 +1,34 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { digest } from "./config.js";
 import type { HubLog } from "./logging.js";
 import { discordNetworkFailure } from "./network.js";
 import { executable } from "./queue.js";
+import { snowflakeBefore } from "./reconciliation.js";
 import { targetOverlapsSource } from "./routing.js";
 import { Store } from "./storage.js";
 
 export interface DiscordSecrets {
     botToken?: string;
     webhooks?: Record<string, string>;
+}
+
+function webhookPayloadMatches(body: any, message: any) {
+    if (Object.keys(body).some(key => !["content", "embeds", "allowed_mentions"].includes(key))) return false;
+    if (message.edited_timestamp || message.attachments?.length || message.components?.length) return false;
+    if ((!body.content && !body.embeds?.length) || (body.content ?? "") !== (message.content ?? "")) return false;
+    const embeds = (values: any[] = []) => values.map(embed => {
+        const result: Record<string, any> = {};
+        for (const key of ["title", "description", "url", "color", "timestamp"]) if (embed[key] !== undefined) {
+            result[key] = key === "timestamp" && Number.isFinite(Date.parse(embed[key])) ? new Date(embed[key]).toISOString() : embed[key];
+        }
+        for (const [key, fields] of Object.entries({ author: ["name", "url", "icon_url"], footer: ["text", "icon_url"], image: ["url"], thumbnail: ["url"] })) {
+            if (embed[key]) result[key] = Object.fromEntries(fields.filter(field => embed[key][field] !== undefined).map(field => [field, embed[key][field]]));
+        }
+        if (embed.fields?.length) result.fields = embed.fields.map((field: any) => ({ name: field.name, value: field.value, inline: field.inline === true }));
+        return result;
+    });
+    return isDeepStrictEqual(embeds(body.embeds), embeds(message.embeds));
 }
 
 export function createDiscordSender(store: Store, secrets: DiscordSecrets, excludedServerIds: string[], fetcher: typeof fetch = fetch, log?: HubLog) {
@@ -106,12 +127,13 @@ export function createDiscordSender(store: Store, secrets: DiscordSecrets, exclu
             return;
         }
         const nonce = digest(job.id).slice(0, 24);
+        const sendStartedAt = Date.now();
         store.transaction(() => {
-            store.db.prepare("INSERT OR IGNORE INTO sender_history VALUES(?,?,?,?,?)").run(target.identity, job.target, target.channel.parent_id ?? "", target.channel.guild_id, Date.now());
-            store.db.prepare("INSERT INTO sink_deliveries VALUES(?,?,?,?,?,'intent','',?,?) ON CONFLICT(delivery_key) DO UPDATE SET identity=excluded.identity,state='intent',updated_at=excluded.updated_at")
-                .run(job.id, job.id, target.identity, job.target, nonce, Date.now(), Date.now());
-            store.db.prepare("UPDATE jobs SET state='sending',lease_until=? WHERE id=?").run(Date.now() + 60_000, job.id);
-            store.db.prepare("UPDATE delivery_attempts SET outcome='sending' WHERE id=?").run(attemptId);
+            store.db.prepare("INSERT OR IGNORE INTO sender_history VALUES(?,?,?,?,?)").run(target.identity, job.target, target.channel.parent_id ?? "", target.channel.guild_id, sendStartedAt);
+            store.db.prepare("INSERT INTO sink_deliveries VALUES(?,?,?,?,?,'intent','',?,?) ON CONFLICT(delivery_key) DO UPDATE SET identity=excluded.identity,state='intent',created_at=excluded.created_at,updated_at=excluded.updated_at")
+                .run(job.id, job.id, target.identity, job.target, nonce, sendStartedAt, sendStartedAt);
+            store.db.prepare("UPDATE jobs SET state='sending',lease_until=? WHERE id=?").run(sendStartedAt + 60_000, job.id);
+            store.db.prepare("UPDATE delivery_attempts SET outcome='sending',started_at=? WHERE id=?").run(sendStartedAt, attemptId);
         });
         let responseStatus = 0;
         let messageId: string;
@@ -140,9 +162,13 @@ export function createDiscordSender(store: Store, secrets: DiscordSecrets, exclu
                     store.db.prepare("UPDATE sink_deliveries SET state='rejected',updated_at=? WHERE delivery_key=?").run(Date.now(), job.id);
                     if (response.status !== 429) store.alert("discord_rejected", `Discord rejected a delivery with HTTP ${response.status}; archived content and job retained`, "critical");
                 });
+                await response.body?.cancel().catch(() => {});
                 return;
             }
-            if (!response.ok) throw new Error("uncertain_discord_response");
+            if (!response.ok) {
+                await response.body?.cancel().catch(() => {});
+                throw new Error("uncertain_discord_response");
+            }
             const message = await response.json();
             if (!/^\d{1,32}$/.test(message.id) || message.channel_id !== job.target) throw new Error("uncertain_discord_ack");
             store.transaction(() => {
@@ -151,9 +177,12 @@ export function createDiscordSender(store: Store, secrets: DiscordSecrets, exclu
                 store.db.prepare("UPDATE jobs SET state='sent',error='' WHERE id=?").run(job.id);
             });
             messageId = message.id;
-        } catch {
+        } catch (error) {
+            const reason = responseStatus >= 400 ? `discord_http_${responseStatus}` : discordNetworkFailure(error)
+                ?? (error instanceof SyntaxError ? "discord_invalid_response"
+                    : error instanceof Error && error.message === "uncertain_discord_ack" ? "discord_invalid_ack" : "discord_response_lost");
             store.transaction(() => {
-                finishAttempt("uncertain", responseStatus, "send_outcome_unknown");
+                finishAttempt("uncertain", responseStatus, reason);
                 store.db.prepare("UPDATE jobs SET state='uncertain',error='send_outcome_unknown' WHERE id=?").run(job.id);
                 store.db.prepare("UPDATE sink_deliveries SET state='uncertain',updated_at=? WHERE delivery_key=?").run(Date.now(), job.id);
                 store.alert("delivery_uncertain", "A Discord send has an uncertain outcome; reconciliation is required before retry", "critical");
@@ -169,25 +198,67 @@ export function createDiscordSender(store: Store, secrets: DiscordSecrets, exclu
     async function reconcile() {
         if (!secrets.botToken) return;
         const cursor = store.metadata("reconciliation_cursor") ?? "";
-        const query = store.db.prepare("SELECT * FROM sink_deliveries WHERE state='uncertain' AND identity LIKE 'bot:%' AND delivery_key>? ORDER BY delivery_key LIMIT 50");
+        const query = store.db.prepare(`SELECT sink.*,job.body,job.route_id,job.config_hash,
+            (SELECT started_at FROM delivery_attempts WHERE job_id=sink.job_id AND outcome='uncertain' ORDER BY id DESC LIMIT 1) AS started_at
+            FROM sink_deliveries sink LEFT JOIN jobs job ON job.id=sink.job_id
+            WHERE sink.state='uncertain' AND sink.delivery_key>? ORDER BY sink.delivery_key LIMIT 50`);
         let rows = query.all(cursor) as any[];
         if (!rows.length && cursor) rows = query.all("") as any[];
+        let failed = 0;
+        let reason = "";
         for (const row of rows) {
             try {
-                const response = await request(`https://discord.com/api/v10/channels/${row.target}/messages?limit=100`, { headers: { Authorization: `Bot ${secrets.botToken}` } });
-                if (!response.ok) continue;
+                const webhook = row.identity.startsWith("webhook:");
+                if (webhook && (!row.body || !row.started_at || row.started_at > row.created_at)) continue;
+                if (webhook) row.started_at = Math.max(row.started_at, row.created_at);
+                const sendFinishedAt = Math.min(row.updated_at, row.started_at + 60_000);
+                const before = webhook ? `&before=${snowflakeBefore(sendFinishedAt + 2001)}` : "";
+                const response = await request(`https://discord.com/api/v10/channels/${row.target}/messages?limit=100${before}`, { headers: { Authorization: `Bot ${secrets.botToken}` } });
+                if (!response.ok) {
+                    failed++;
+                    reason = `discord_http_${response.status}`;
+                    await response.body?.cancel().catch(() => {});
+                    if (response.status === 429) break;
+                    continue;
+                }
                 const messages = await response.json();
-                if (!Array.isArray(messages)) continue;
-                const found = messages.find(message => message.channel_id === row.target && String(message.nonce ?? "") === row.nonce
-                    && `bot:${message.author?.id}` === row.identity);
-                if (!found) continue;
+                if (!Array.isArray(messages)) throw new Error("invalid_history_response");
+                if (webhook && messages.length >= 100 && !messages.some(message => Date.parse(message.timestamp) < row.started_at - 2000)) continue;
+                const matches = messages.filter(message => {
+                    if (!/^\d{1,32}$/.test(message.id) || message.channel_id !== row.target) return false;
+                    if (!webhook) return !message.webhook_id && String(message.nonce ?? "") === row.nonce && `bot:${message.author?.id}` === row.identity;
+                    const timestamp = Date.parse(message.timestamp);
+                    return `webhook:${message.webhook_id}` === row.identity && timestamp >= row.started_at - 2000 && timestamp <= sendFinishedAt + 2000
+                        && webhookPayloadMatches(JSON.parse(row.body), message);
+                });
+                if (matches.length !== 1) continue;
+                const [found] = matches;
+                if (store.db.prepare("SELECT 1 FROM sink_deliveries WHERE message_id=? AND delivery_key<>?").get(found.id, row.delivery_key)) continue;
+                if (webhook) {
+                    const timestamp = Date.parse(found.timestamp);
+                    const competing = store.db.prepare(`SELECT job.body FROM sink_deliveries sink JOIN jobs job ON job.id=sink.job_id
+                        LEFT JOIN delivery_attempts attempt ON attempt.job_id=job.id AND attempt.outcome IN ('sending','sent','uncertain')
+                        WHERE sink.identity=? AND sink.target=? AND sink.delivery_key<>? AND sink.state<>'rejected'
+                        AND coalesce(attempt.started_at,sink.created_at)<=?
+                        AND (CASE WHEN attempt.id IS NULL THEN sink.updated_at
+                            ELSE min(CASE WHEN attempt.finished_at>0 THEN attempt.finished_at ELSE sink.updated_at END,attempt.started_at+60000)
+                            END)>=?`).all(row.identity, row.target, row.delivery_key, timestamp + 2000, timestamp - 2000) as any[];
+                    if (competing.some(candidate => webhookPayloadMatches(JSON.parse(candidate.body), found))) continue;
+                }
                 store.transaction(() => {
                     store.db.prepare("UPDATE sink_deliveries SET state='sent',message_id=?,updated_at=? WHERE delivery_key=?").run(found.id, Date.now(), row.delivery_key);
                     store.db.prepare("UPDATE jobs SET state='sent',error='' WHERE id=?").run(row.job_id);
                 });
-                log?.("delivery_sent", { jobId: row.job_id, target: row.target, messageId: found.id, reconciled: true });
+                log?.("delivery_sent", {
+                    jobId: row.job_id, target: row.target, messageId: found.id, reconciled: true,
+                    routeId: row.route_id ?? "", routeName: store.config(row.config_hash)?.snapshot.routes.find(route => route.routeId === row.route_id)?.name ?? "",
+                });
+            } catch (error) {
+                failed++;
+                reason = discordNetworkFailure(error) ?? "discord_reconciliation_response_invalid";
             } finally { store.setMetadata("reconciliation_cursor", row.delivery_key); }
         }
+        if (failed) log?.("delivery_reconciliation_deferred", { failed, reason });
     }
     return { send, reconcile };
 }

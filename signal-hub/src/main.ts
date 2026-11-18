@@ -2,7 +2,7 @@ import { chmodSync,existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { flushAlerts, refreshHealthAlerts } from "./alerts.js";
+import { flushAlerts, refreshHealthAlerts, refreshRecoveryCoverage } from "./alerts.js";
 import { createConfigSync, digest, validateSnapshot } from "./config.js";
 import { createDashboard } from "./dashboard.js";
 import { createDiscordSender } from "./discord.js";
@@ -51,6 +51,7 @@ if (command === "init") {
         const { settings, secrets } = configuration;
         store.setMetadata("test_mode", String(settings.testMode));
         store.setMetadata("forward_after", settings.forwardAfter);
+        refreshRecoveryCoverage(store, settings, Boolean(secrets.botToken));
         const network = configureNetwork();
         const log = createLogger(join(runtimeDirectory, "logs"));
         const { excludedServerIds } = settings;
@@ -105,7 +106,14 @@ if (command === "init") {
                         deliveryWorkers--;
                         try {
                             const state = store.db.prepare("SELECT state,error FROM jobs WHERE id=?").get(job.id) as any;
-                            if (state.state !== "sent") log("delivery_finished", { jobId: job.id, routeId: job.route_id, messageKey: job.message_key, kind: job.kind, target: job.target, attempts: job.attempts, state: state.state, code: state.error, durationMs: Date.now() - startedAt });
+                            if (state.state !== "sent") {
+                                const attempt = store.db.prepare("SELECT status,error FROM delivery_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1").get(job.id) as any;
+                                log("delivery_finished", {
+                                    jobId: job.id, routeId: job.route_id, routeName: store.config(job.config_hash)?.snapshot.routes.find(route => route.routeId === job.route_id)?.name ?? "",
+                                    messageKey: job.message_key, kind: job.kind, target: job.target, attempts: job.attempts,
+                                    state: state.state, code: state.error, reason: attempt?.error ?? "", status: attempt?.status ?? 0, durationMs: Date.now() - startedAt,
+                                });
+                            }
                         } catch { log("delivery_status_unavailable"); }
                     });
                 }
@@ -113,7 +121,7 @@ if (command === "init") {
                     const job = store.claim("extract");
                     if (job) {
                         extracting = true;
-                        void background("extraction_worker_failed", () => runExtraction(store, job, secrets.modelApiKey, excludedServerIds)).finally(() => { extracting = false; });
+                        void background("extraction_worker_failed", () => runExtraction(store, job, secrets.modelApiKey, excludedServerIds, log)).finally(() => { extracting = false; });
                     }
                 }
                 if (lastSchedulerError) { store.resolveAlert("scheduler_failed"); lastSchedulerError = 0; }
@@ -136,7 +144,7 @@ if (command === "init") {
         });
         server.requestTimeout = 30_000;
         server.headersTimeout = 15_000;
-        const dashboard = createDashboard(store, { databasePath, excludedServerIds });
+        const dashboard = createDashboard(store, { databasePath, excludedServerIds, dingTalkEnabled: Boolean(secrets.dingTalkWebhook) });
         dashboard.requestTimeout = 10_000;
         dashboard.headersTimeout = 10_000;
         dashboard.on("error", () => {
@@ -178,12 +186,10 @@ if (command === "init") {
             every(60_000, "bot_history_recovery_failed", async () => {
                 if (settings.recoveryAccountId && settings.botHistoryEnabled && secrets.botToken) await recoverBotHistory(store, secrets.botToken, settings.recoveryAccountId, excludedServerIds);
             });
-            every(60_000, "history_coverage_check_failed", () => {
-                if (!settings.recoveryAccountId || (!settings.loggerDatabase && !settings.botHistoryEnabled)) store.alert("history_coverage_degraded", "No independent history recovery source is configured; durable live handoff remains active");
-                else store.resolveAlert("history_coverage_degraded");
-            });
+            every(60_000, "history_coverage_check_failed", () => refreshRecoveryCoverage(store, settings, Boolean(secrets.botToken)));
             every(30_000, "health_monitor_failed", () => {
-                refreshHealthAlerts(store);
+                const expired = refreshHealthAlerts(store);
+                if (expired) log("signal_jobs_expired", { jobs: expired });
                 writeDurable(join(runtimeDirectory, "heartbeat.json"), JSON.stringify({ time: Date.now(), pid: process.pid }));
             });
         });

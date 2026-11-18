@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { readStatistics, storageBytes } from "./statistics.js";
 import { Store } from "./storage.js";
 
-export function createDashboard(store: Store, options: { databasePath?: string; excludedServerIds?: string[]; } = {}) {
+export function createDashboard(store: Store, options: { databasePath?: string; excludedServerIds?: string[]; dingTalkEnabled?: boolean; } = {}) {
     const assets = new Map([
         ["/", { type: "text/html; charset=utf-8", body: readFileSync(new URL("./dashboard.html", import.meta.url)) }],
         ["/dashboard.css", { type: "text/css; charset=utf-8", body: readFileSync(new URL("./dashboard.css", import.meta.url)) }],
@@ -21,6 +21,12 @@ export function createDashboard(store: Store, options: { databasePath?: string; 
                 const statistics = readStatistics(store, options.excludedServerIds);
                 const body = path === "/healthz" ? { ok: true, service: "signal-hub", health: statistics.health } : {
                     ...statistics,
+                    notifications: {
+                        enabled: Boolean(options.dingTalkEnabled),
+                        failures: Number(store.metadata("alert_send_failures") ?? 0),
+                        nextAttemptAt: Number(store.metadata("alert_next_attempt_at") ?? 0),
+                        nextDigestAt: Number(store.metadata("alert_next_digest_at") ?? 0),
+                    },
                     resources: { databaseBytes: storageBytes(options.databasePath), rssBytes: process.memoryUsage().rss, heapBytes: process.memoryUsage().heapUsed, pid: process.pid },
                 };
                 response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });

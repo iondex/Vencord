@@ -157,6 +157,15 @@ export function openStore(path: string) {
     function recoverDeliveries() {
         return db.prepare("UPDATE jobs SET state='pending',retry_count=0,recovery_cycles=recovery_cycles+1 WHERE state='retry_wait' AND due_at<=?").run(Date.now()).changes;
     }
+    function expireSignals(now = Date.now()) {
+        return Number(db.prepare(`UPDATE jobs SET state='expired',error=CASE WHEN error='' THEN 'stale_signal' ELSE error END
+            WHERE kind IN ('extract','signal') AND state IN ('pending','held','review','retry_wait')
+            AND NOT EXISTS(SELECT 1 FROM sink_deliveries WHERE job_id=jobs.id AND state IN ('intent','uncertain','sent'))
+            AND EXISTS(SELECT 1 FROM messages WHERE message_key=jobs.message_key AND julianday(
+                CASE WHEN json_type(envelope,'$.message.timestamp')='text' THEN json_extract(envelope,'$.message.timestamp')
+                    ELSE json_extract(envelope,'$.capturedAt') END)<=julianday(?))`)
+            .run(new Date(now - 15 * 60_000).toISOString()).changes);
+    }
     function deliveries(messageKey?: string) {
         return db.prepare(`SELECT receipt.message_key,receipt.route_id,coalesce(nullif(job.target,''),receipt.target) AS target,receipt.decision,receipt.config_hash,
             job.id AS job_id,job.kind,job.part,job.state,job.attempts,job.retry_count,job.recovery_cycles,job.due_at,job.error,
@@ -217,6 +226,6 @@ export function openStore(path: string) {
             alertSendFailures: Number(metadata("alert_send_failures") ?? 0),
         };
     }
-    return { db, transaction, metadata, setMetadata, config, installConfig, ingest, ownOutput, recoverLeases, claim, enqueue, recordRoute, retryDelivery, recoverDeliveries, deliveries, deliveryTrace, backlog, alert, resolveAlert, status, close: () => db.close() };
+    return { db, transaction, metadata, setMetadata, config, installConfig, ingest, ownOutput, recoverLeases, claim, enqueue, recordRoute, retryDelivery, recoverDeliveries, expireSignals, deliveries, deliveryTrace, backlog, alert, resolveAlert, status, close: () => db.close() };
 }
 export type Store = ReturnType<typeof openStore>;

@@ -63,17 +63,22 @@ function collectStatistics(store: Store, now: number, excludedServerIds: string[
         return { time, captured: captures.get(time) ?? 0, delivered: deliveries.get(time) ?? 0, failed: failures.get(time) ?? 0 };
     });
     const durationSamples = (db.prepare("SELECT finished_at-started_at AS duration FROM delivery_attempts WHERE outcome='sent' ORDER BY id DESC LIMIT 500").all() as { duration: number; }[]).map(row => row.duration).sort((first, second) => first - second);
-    const activeAlerts = db.prepare("SELECT code,severity,due_at AS since,sent_at AS lastNotifiedAt FROM alerts WHERE active=1 ORDER BY severity,due_at LIMIT 50").all();
+    const activeAlerts = db.prepare("SELECT code,severity,due_at AS since,sent_at AS lastNotifiedAt,attempts AS notificationFailures,due_at AS nextNotificationAt FROM alerts WHERE active=1 ORDER BY severity,due_at LIMIT 50")
+        .all() as { code: string; severity: string; since: number; lastNotifiedAt: number; notificationFailures: number; nextNotificationAt: number; }[];
     const attention = jobStates.some(row => ["retry_wait", "uncertain", "held", "dead", "review"].includes(row.state));
     const health = paused ? "paused" : !config || !syncedAt || now - syncedAt > 900_000 || attention || activeAlerts.length ? "degraded" : "healthy";
-    const recentFailures = db.prepare(`SELECT attempt.finished_at AS time,job.route_id AS routeId,job.target,attempt.outcome,attempt.status,attempt.error AS code
+    const recentFailures = db.prepare(`SELECT attempt.finished_at AS time,job.route_id AS routeId,job.target,attempt.outcome,attempt.status,attempt.error AS code,
+        job.id AS jobId,job.state AS currentState,job.attempts AS totalAttempts,job.due_at AS nextAttemptAt,
+        (SELECT count(*) FROM delivery_attempts AS later WHERE later.job_id=job.id AND later.id>attempt.id) AS subsequentAttempts
         FROM delivery_attempts AS attempt JOIN jobs AS job ON job.id=attempt.job_id WHERE attempt.finished_at>0 AND attempt.outcome IN ('rejected','preflight_failed','uncertain') ORDER BY attempt.id DESC LIMIT 20`)
-        .all() as { time: number; routeId: string; target: string; outcome: string; status: number; code: string; }[];
+        .all() as { time: number; routeId: string; target: string; outcome: string; status: number; code: string; jobId: string; currentState: string; totalAttempts: number; nextAttemptAt: number; subsequentAttempts: number; }[];
     return {
         observedAt: now, startedAt, uptimeSeconds: Math.max(0, Math.floor((now - startedAt) / 1000)), health, paused, testMode, summary,
         config: { syncedAt, ageSeconds: syncedAt ? Math.max(0, Math.floor((now - syncedAt) / 1000)) : null, routes: routes.length, enabledRoutes: routes.filter(route => route.enabled).length },
+        recovery: { status: store.metadata("history_recovery_status") ?? "not_configured" },
         traffic: { minute: windows(now - 60_000), hour, day, today: windows(Date.parse(`${new Date(now + 28_800_000).toISOString().slice(0, 10)}T00:00:00+08:00`)) },
         timeline, routes, jobStates,
+        pendingExtractions: jobStates.filter(row => row.kind === "extract" && pendingStates.has(row.state)).reduce((total, row) => total + row.total, 0),
         messageStates: db.prepare("SELECT state,count(*) AS total FROM messages GROUP BY state").all(),
         activeAlerts,
         recentFailures: recentFailures.map(row => ({ ...row, code: /^[\w:.-]{0,128}$/.test(row.code) ? row.code : "unexpected_error" })),
