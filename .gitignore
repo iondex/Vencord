@@ -25,3 +25,5 @@ ExtensionCache/
 /settings
 /data/
 signal-hub/var/
+
+.env
