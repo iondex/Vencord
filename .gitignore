@@ -24,3 +24,5 @@ src/userplugins
 ExtensionCache/
 /settings
 /data/
+
+.env
